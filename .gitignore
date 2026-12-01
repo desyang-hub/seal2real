@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Training outputs
+outputs/
+*.pth
+*.pt
+
+# Data (user-provided)
+data/real_seals/
+data/synthetic_seals/
+data/documents/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+Thumbs.db
+.DS_Store

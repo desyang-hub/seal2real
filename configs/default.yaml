@@ -1,0 +1,58 @@
+# Seal2Real default configuration
+# Paper: "Seal2Real: Prompt Prior Learning on Diffusion Model for
+#        Unsupervised Document Seal Data Generation and Realisation"
+
+# ---------------- Paths (relative to repo root) ----------------
+data:
+  real_dir:       data/real_seals       # unpaired real seal document images
+  synthetic_seals: data/synthetic_seals # traditionally-synthesized seal docs
+  documents:      data/documents        # seal-free documents (for synthesis)
+  out_dir:        outputs
+
+# ---------------- Stable Diffusion base ----------------
+sd:
+  model_id:  "stabilityai/stable-diffusion-2-base"
+
+# ---------------- Stage 1: Prompt Learning (Eq. 1-2) ----------------
+stage1:
+  real_prompt_init:  "A photo of document with real seal"
+  fake_prompt_init:  "A photo of document with fake seal"
+  lr_prompt: 1.0e-4
+  lr_unet:   1.0e-5
+  batch_size: 2
+  train_steps: 5000
+  unet_finetune_every: 5      # UNet fine-tune every N prompt steps
+  grad_clip: 1.0
+  save_every: 500
+  seed: 42
+
+# ---------------- Stage 2: Forger Network (Eq. 3-6) ----------------
+stage2:
+  unet_base_channels: 32
+  unet_depths: 4
+  lr_forger: 1.0e-4
+  batch_size: 2
+  train_steps: 8000
+  alpha: 1.0                  # content loss weight (Eq. 5)
+  gan_warmup: 500             # pure content+prompt before GAN
+  gan_weight: 0.1             # adversarial loss weight
+  vgg_layer: 32               # VGG19 features[:33] ~ block4_3
+  image_loss_weight: 0.5      # L_image weight
+  save_every: 500
+  seed: 42
+
+# ---------------- Downstream evaluation ----------------
+downstream:
+  split: 0.8
+  segmentation:
+    base_channels: 32
+    epochs: 50
+    lr: 1.0e-4
+  authenticity:
+    clip_model: "openai/clip-vit-base-patch32"
+    epochs: 10
+    lr: 1.0e-3
+  ocr:
+    num_classes: 256
+    epochs: 10
+    lr: 1.0e-3
