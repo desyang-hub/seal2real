@@ -1,108 +1,84 @@
-"""Inference — generate realistic seal images using the learned prompt priors.
+"""Inference: generate seals with the learned priors, or realise a synthetic one.
 
-After Stage 1 (and optionally Stage 2), you can:
-  1. Generate a "real-looking" seal document image from the real prompt.
-  2. Generate a "fake" seal document image from the fake prompt.
-  3. Run the forger network on a synthetic seal to produce a realistic one.
+Three entry points:
+
+  * :meth:`Seal2RealInference.generate` -- the Stage-1 model conditioned on the
+    learned real / fake prompt (paper Fig.7).
+  * :meth:`Seal2RealInference.forge`    -- run the Stage-2 forger network on a
+    traditionally synthesised seal, preserving geometry (paper Fig.8).
 """
 from __future__ import annotations
 
 import os
+
 import torch
 from PIL import Image
-from diffusers import DDIMScheduler
-from diffusers.pipelines.stable_diffusion import StableDiffusionPipeline
+import torchvision.transforms as T
 
-from .models.forger_unet import ForgerUNet
+from .data.datasets import to_rgb
+from .models.forger_unet import ForgerUNet, load_forger
+from .models.sd_adapter import build_backend
 
 
 class Seal2RealInference:
     def __init__(self, cfg: dict, device: torch.device,
                  stage1_ckpt: str | None = None,
-                 stage2_ckpt: str | None = None):
+                 stage2_ckpt: str | None = None,
+                 backend=None):
+        self.cfg = cfg
         self.device = device
-        sd_cfg = cfg["sd"]
+        self.resolution = int(cfg["sd"].get("resolution", 512))
 
-        self.pipe = StableDiffusionPipeline.from_pretrained(
-            sd_cfg["model_id"], safety_checker=None,
-            scheduler=DDIMScheduler(beta_start=0.00085, beta_end=0.012,
-                                    beta_schedule="scaled_linear",
-                                    clip_sample=False, set_alpha_to_one=False),
-        ).to(device)
-        self.pipe.vae.eval()
-        self.pipe.text_encoder.eval()
-        self.pipe.unet.eval()
+        self.backend = backend if backend is not None else build_backend(cfg, device)
+        if getattr(self.backend, "is_stub", False):
+            self.backend.to(device)
+        self.backend.set_denoiser_trainable(False)
 
-        # load stage-1 weights if available
-        if stage1_ckpt and os.path.isfile(stage1_ckpt):
-            ckpt = torch.load(stage1_ckpt, map_location="cpu")
-            self.real_embedding = ckpt["real_embedding"].to(device)
-            self.fake_embedding = ckpt["fake_embedding"].to(device)
-            self.pipe.unet.load_state_dict(ckpt["unet"])
-        else:
+        stage1_ckpt = stage1_ckpt or os.path.join(cfg["data"]["out_dir"],
+                                                  "stage1", "final.pth")
+        if not os.path.isfile(stage1_ckpt):
             raise FileNotFoundError(f"Stage-1 checkpoint not found: {stage1_ckpt}")
+        ckpt = torch.load(stage1_ckpt, map_location="cpu")
+        self.backend.load_denoiser_state_dict(ckpt["denoiser"])
+        self.real_embedding = ckpt["real_embedding"].to(device)
+        self.fake_embedding = ckpt["fake_embedding"].to(device)
 
-        # optional forger
         self.forger: ForgerUNet | None = None
-        if stage2_ckpt and os.path.isfile(stage2_ckpt):
-            s2 = cfg["stage2"]
-            self.forger = ForgerUNet(
-                base_channels=s2["unet_base_channels"],
-                depths=s2["unet_depths"]).to(device)
-            self.forger.load_state_dict(torch.load(stage2_ckpt, map_location="cpu"))
-            self.forger.eval()
+        stage2_ckpt = stage2_ckpt or os.path.join(cfg["data"]["out_dir"],
+                                                  "stage2", "forger_final.pth")
+        if os.path.isfile(stage2_ckpt):
+            try:
+                self.forger = load_forger(stage2_ckpt, device)
+            except ValueError:
+                # legacy checkpoint: fall back to the configured architecture
+                s2 = cfg["stage2"]
+                self.forger = load_forger(
+                    stage2_ckpt, device,
+                    fallback_arch={"base_channels": int(s2["unet_base_channels"]),
+                                   "depths": int(s2["unet_depths"])})
 
     # ------------------------------------------------------------------
     @torch.no_grad()
     def generate(self, use_real: bool = True, num_steps: int = 50,
-                 height: int = 512, width: int = 512,
-                 guidance_scale: float = 7.5,
-                 generator: torch.Generator | None = None) -> list[Image.Image]:
-        """Text-to-image generation conditioned on the learned prompt."""
+                 size: int | None = None) -> list[Image.Image]:
+        """Unconditional-ish sampling from the learned prompt (paper Fig.7)."""
         emb = self.real_embedding if use_real else self.fake_embedding
-        self.pipe.scheduler.set_timesteps(num_steps)
-
-        bs = emb.shape[0]
-        shape = (bs, self.pipe.unet.in_channels, height // 8, width // 8)
-        latents = torch.randn(shape, device=self.device,
-                              dtype=emb.dtype) * self.pipe.scheduler.init_noise_sigma
-
-        # classifier-free guidance with empty prompt
-        uncond_ids = self.pipe.tokenizer(
-            [""] * bs, padding="max_length",
-            max_length=self.pipe.tokenizer.model_max_length,
-            truncation=True, return_tensors="pt").input_ids.to(self.device)
-        with torch.no_grad():
-            uncond_emb = self.pipe.text_encoder(uncond_ids)[0]
-
-        for t in self.pipe.scheduler.timesteps:
-            inp = self.pipe.scheduler.scale_model_input(
-                torch.cat([latents, latents]), t)
-            cond = torch.cat([uncond_emb, emb.repeat(bs, 1, 1)])
-            pred = self.pipe.unet(inp, t, encoder_hidden_states=cond).sample
-            pred_uncond, pred_cond = pred.chunk(2)
-            pred = pred_uncond + guidance_scale * (pred_cond - pred_uncond)
-            latents = self.pipe.scheduler.step(pred, t, latents).prev_sample
-
-        latents = latents / 0.18215
-        images = self.pipe.vae.decode(latents).sample
-        images = (images / 2 + 0.5).clamp(0, 1)
-        return [Image.fromarray((img.cpu().permute(1, 2, 0).numpy() * 255).astype("uint8"))
-                for img in images]
+        images = self.backend.sample(emb, num_steps=num_steps,
+                                     size=size or self.resolution)
+        images = (images.clamp(-1, 1) + 1) / 2
+        return [Image.fromarray((img.permute(1, 2, 0).cpu().numpy() * 255)
+                                .astype("uint8")) for img in images]
 
     # ------------------------------------------------------------------
     @torch.no_grad()
     def forge(self, synth_image: Image.Image) -> Image.Image:
-        """Run the forger network on a synthetic seal document image."""
+        """f_phi(I_s): realistic seal with the geometry of the input preserved."""
         if self.forger is None:
-            raise RuntimeError("Forger not loaded. Pass stage2_ckpt.")
-        import torchvision.transforms as T
-        tf = T.Compose([
-            T.Resize((512, 512)), T.ToTensor(),
-            T.Normalize([0.5] * 3, [0.5] * 3),
-        ])
-        x = tf(synth_image.convert("RGB")).unsqueeze(0).to(self.device)
-        out = self.forger(x)
-        out = (out / 2 + 0.5).clamp(0, 1)
-        return Image.fromarray(
-            (out[0].cpu().permute(1, 2, 0).numpy() * 255).astype("uint8"))
+            raise RuntimeError(
+                "Forger weights not loaded; run Stage 2 or pass stage2_ckpt.")
+        tf = T.Compose([T.Resize((self.resolution, self.resolution)),
+                        T.ToTensor(), T.Normalize([0.5] * 3, [0.5] * 3)])
+        x = tf(to_rgb(synth_image)).unsqueeze(0).to(self.device)
+        out = (self.forger(x) + 1) / 2
+        return Image.fromarray((out[0].permute(1, 2, 0).cpu().numpy() * 255)
+                               .astype("uint8"))

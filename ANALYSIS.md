@@ -1,118 +1,75 @@
-# Seal2Real 官方代码分析报告
+# Seal2Real：论文 ↔ 复现代码 一致性审计
 
-## 1. 仓库结构
+审计对象：
+* 论文 `papers/Seal2Real_Document_Seal_Data_Generation.pdf`（arXiv:2310.00546v3）
+* 官方代码 `train.py` / `pipeline.py` / `datasets.py` / `scheduler.py` / `utils.py`
+* 复现代码 `seal2real/` + `scripts/` + `tests/`
 
-```
-Seal2Real/
-├── README.MD        # 使用说明
-├── framework.png    # 框架图
-├── train.py         # 主训练脚本（阶段一 Prompt Learning）
-├── pipeline.py      # StableEditPipeline（核心：训练 + 推理 + 编辑）
-├── datasets.py      # RealDataset / FakeDataset
-├── scheduler.py     # LMSDiscreteScheduler（自定义采样器）
-└── utils.py         # 注意力操作工具（用于图像编辑）
-```
+结论先行：**官方代码只实现了论文 Step 1 的一半**，且缺陷会影响结果；
+复现代码按公式补齐 Eq.1–Eq.6 与 Table 2 协议。下表逐条可核对。
 
-## 2. 官方代码覆盖了论文哪些部分
+---
 
-| 论文组件 | 官方代码 | 状态 |
+## 1. 官方代码审计（保留作为证据）
+
+| 位置 | 问题 |
+|---|---|
+| `train.py:108-125` | 读入 `init_fake_image` 但损失只用 `init_real_image`；`optimizer_prompt.step()` 同时更新两个 embedding，而 `fake_embedding.grad is None` → Adam 跳过 → **`T_f` 全程未被训练** |
+| `train.py:92` | `iteration = 1162` 硬编码断点续训残留 |
+| `train.py:28` | 无条件 `init_process_group(backend='nccl')`，单卡/CPU 直接崩 |
+| `train.py:37,64-66,78,144` | `/placeholder/...` 硬编码路径 |
+| `datasets.py:10` | `RealDataset.__init__` 忽略传入的 `dir_train`，改用占位路径 |
+| `datasets.py:45-48` | `FakeDataset` 的 label 逻辑对纯合成集无意义（永为 0） |
+| 全仓库 | **无 Eq.3–Eq.6、无 forger 网络、无对抗训练** |
+| 全仓库 | 无 Seal-DB 合成、无下游任务、无配置文件 |
+
+## 2. 论文要求 ↔ 复现实现
+
+| # | 论文 | 复现代码 | 状态 |
+|---|---|---|---|
+| 1 | Eq.1，θ 冻结，学 `T_r`+`T_f` | `losses.eq1_prompt_loss` + `Stage1Trainer`（`set_denoiser_trainable(False)`） | ✅ 已对齐（测试：`test_stage1_eq2_is_not_run_while_unscheduled`） |
+| 2 | Eq.2，prompt 固定，学 θ | `losses.eq2_unet_loss`（内部 detach prompt）+ `prompt_steps_per_unet` | ✅ |
+| 3 | Eq.3 `L_prior` | `losses.eq3_prior_loss`（`t_r` 分布 + `T_r`） | ✅ |
+| 4 | Eq.4 VGG 5 层加权 L2 | `losses.eq4_content_loss` + `VGGFeatureExtractor.forward_multi` | ✅ 公式级；`α_l`/层号为假设 |
+| 5 | Eq.5 `L_prior + w·L_content` | `losses.eq5_forger_loss`；`stage2.w`（旧的 `alpha` 已弃用并自动迁移） | ✅ |
+| 6 | Eq.6 交替对抗（`T_f,θ` ⟷ `φ`） | `eq6_adv_discriminator_loss` / `eq6_adv_forger_loss`；`Stage2Trainer` phase C | ✅ 已重写（测试断言 `T_f` 与 θ 真的变化） |
+| 7 | Sec.2.3 三段式 | `Stage2Trainer.phases()` = content → forger → adversarial | ✅ |
+| 8 | Sec.2.4 CLIP 冻结 | `DiffusersBackend` 冻结 `text_encoder`/`vae` | ✅ |
+| 9 | Sec.1 印章透明背景保存 | `seal_synthesis` 输出 `rgba_*.png` | ✅ |
+| 10 | Sec.3.1 Adam 2e-6 | `stage1.lr_unet` / `stage2.lr_sd_adv` = 2e-6 | ✅ |
+| 11 | Table 2 同量 A/B | `scripts/run_downstream.py`（同一 split、同一数量） | ✅ 协议级 |
+| 12 | Table 2 OCR = SwinTextSpotter | CRNN+CTC（`backend: swin` 抛 NotImplementedError） | ⚠️ 明确偏离 |
+
+## 3. 本轮删除的错误设计
+
+| 旧实现 | 问题 | 现在 |
 |---|---|---|
-| 阶段一 Prompt Learning (Eq.1-2) | `train.py` + `pipeline.train_real/train_fake` | ✅ 有，但有 bug |
-| 阶段二 Forger Network (Eq.3-6) | — | ❌ **完全缺失** |
-| Seal-DB 数据集构建 | — | ❌ 缺失（README 指向 DocBank） |
-| 下游任务评估（分割/鉴别/OCR） | — | ❌ 缺失 |
-| 推理/生成 | `pipeline.__call__` / `prompt_generate` | ✅ 有 |
-| 图像编辑（attention 操控） | `utils.py` + `weighted_generate` | ✅ 有（超出论文范围） |
+| `L_image`（单层 VGG，`image_loss_weight`） | 论文没有这个损失；Eq.4 才是 VGG 感知损失 | 删除，VGG 归位到 Eq.4 |
+| `adv_score = MSE(pred_f, pred_s)` | 两次**不同随机 t/噪声**的预测互比，无物理意义 | 删除，改为 Eq.6 的两个真实项 |
+| Stage2 冻结 `T_f`/θ | Eq.6 要求它们被优化 | phase C 解冻并按 `adv_every` 更新 |
+| `stage2.alpha` | 与 Eq.5 符号不一致 | 重命名 `w`，旧键自动迁移/冲突报错 |
+| 像素 L2 当作 `L_content` | 与 Eq.4 公式不符 | 默认 `content_pixel_weight: 0.0` |
 
-## 3. 官方代码的具体问题
-
-### 3.1 `train.py`
-
-| 行号 | 问题 | 修复 |
-|---|---|---|
-| 28 | `torch.distributed.init_process_group(backend='nccl')` 强制分布式，单机无 GPU 会崩 | 改为可选 |
-| 37 | `model_path = "/placeholder/path/to/model"` | 改为 argparse 参数 |
-| 64-66 | `torch.load("/placeholder/path/to/fake_embedding.pth")` 硬编码路径，且**加载预训练 embedding 而非从头学** | 改为可配置；提供"从 prompt 文本初始化"选项 |
-| 69-71 | `fake_embedding` / `real_embedding` 是 `nn.Parameter`，但形状 `[1, 77, 768]` 需与 UNet 的 `encoder_hidden_states` 匹配 | 保留，加 shape 检查 |
-| 78 | `RealDataset(dir_train="/placeholder/path/to/real_data")` 硬编码 | 改为 argparse |
-| 80 | `FakeDataset()` 无参数，但 `datasets.py` 中 `FakeDataset.__init__` 默认 `dir_train="/placeholder/path/to/fake_data"` | 统一 |
-| 92 | `iteration = 1162` 硬编码起始值（疑似作者断点续训残留） | 改为 0 或可配置 |
-| 94-156 | 主循环：每个 iteration 遍历整个 fake+real dataloader，但 `num` 计数逻辑混乱（`num = num + batchsize` 在 zip 循环内） | 重写为清晰的双数据流 |
-| 114-121 | 只用了 `init_real_image`（真实图）做去噪，**fake 分支 `init_fake_image` 从未进入损失计算**！ | **严重 bug**：应同时优化 real/fake 两个 prompt |
-| 124-125 | `noise_pred = pipe.unet(noisy_latents, timesteps, real_embedding.repeat(...))` 只用 real | 应交替或同时 |
-| 126-141 | 只 `loss_real_diff.backward()`，`optimizer_prompt.step()` 同时更新两个 embedding，但只有 real 有梯度 | fake embedding 永远不更新 |
-| 150 | `pipe(text_embeddings=real_embedding)` 推理时 `__call__` 期望 `[1, 77, 768]`，OK | — |
-
-**核心 bug 总结**：官方 `train.py` 实际只训练了 **real prompt**，**fake prompt 从未被优化**（`init_fake_image` 读了但没进损失）。这与论文 Eq.1-2 的"同时学习 real/fake 两个 prompt"不符。
-
-### 3.2 `pipeline.py`
-
-- `train_fake` / `train_real`：与 `train.py` 逻辑重复，同样存在"只优化一个分支"的问题。
-- `get_all_fake_embedding` / `get_all_real_embedding`：只优化 embedding，返回结果，**不微调 UNet**。
-- `train_text_embedding` + `train_model`：单图文本反转 + UNet 微调，可用于单张图编辑。
-- `__call__`：标准 DDIM 采样，接受 `text_embeddings` 参数，OK。
-- `weighted_generate` / `prompt_generate` / `image_inversion`：基于 attention 操控的编辑，**超出论文范围**，依赖 `utils.py` 的 monkey-patch。
-- 所有路径硬编码 `./placeholder_tmp_dir/`。
-
-### 3.3 `datasets.py`
-
-- `RealDataset.__init__` 忽略传入的 `dir_train`，硬编码 `/placeholder/path/to/real_data`（第 10 行）。
-- `FakeDataset` 的 label 逻辑：路径含 "real" → 1，否则 → 0，但 FakeDataset 本应只含 fake 数据，label 始终为 0，无意义。
-- 两者都 Resize 到 512×512，但论文未明确分辨率，512 对 SD 2-base 合理。
-
-### 3.4 `scheduler.py`
-
-- 自定义 LMS 采样器，用于推理，逻辑正确。
-
-### 3.5 `utils.py`
-
-- 注意力 monkey-patch，用于图像编辑（`weighted_generate`），与论文核心方法无关。
-
-## 4. 官方代码 vs 论文的差距
-
-1. **阶段二 Forger Network 完全缺失**：论文 Fig.4 的 `f_φ` U-Net、`L_prompt`、`L_content`、`L_image`、`L_adversarial` 四个损失、交替对抗训练——官方代码一行都没有。
-2. **阶段一 fake prompt 未训练**（见 3.1 核心 bug）。
-3. **Seal-DB 数据集构建脚本缺失**：论文说用传统方法合成 2 万张带标签印章图，官方没给合成代码。
-4. **下游任务评估缺失**：U-Net 分割、CLIP 鉴别、SwinTextSpotter OCR 都没实现。
-5. **无配置文件**：所有超参硬编码。
-6. **无分布式训练支持**（虽然用了 DistributedSampler，但 train.py 强制 init_process_group）。
-
-## 5. 复现计划
-
-在 `D:\DSH\seal2real\` 下构建完整可运行代码：
+## 4. 验证
 
 ```
-seal2real/
-├── requirements.txt
-├── configs/
-│   └── default.yaml
-├── seal2real/
-│   ├── __init__.py
-│   ├── models/
-│   │   ├── __init__.py
-│   │   ├── forger_unet.py      # 阶段二 f_φ U-Net
-│   │   └── vgg_features.py     # L_image 特征提取
-│   ├── data/
-│   │   ├── __init__.py
-│   │   ├── datasets.py         # RealDataset / FakeDataset（修复版）
-│   │   └── seal_synthesis.py   # 传统印章合成（生成 Seal-DB）
-│   ├── stage1_prompt_learning.py   # Eq.1-2（修复 fake 分支）
-│   ├── stage2_forger.py            # Eq.3-6（官方缺失，新写）
-│   ├── inference.py                # 推理：用学到的 prompt 生成印章
-│   └── downstream/
-│       ├── __init__.py
-│       ├── segmentation.py         # U-Net 印章分割
-│       ├── authenticity.py         # CLIP 真伪鉴别
-│       └── ocr.py                  # SwinTextSpotter OCR
-├── scripts/
-│   ├── run_stage1.py
-│   ├── run_stage2.py
-│   ├── run_inference.py
-│   ├── run_downstream.py
-│   └── generate_seal_db.py
-├── data/
-│   ├── real_seals/       # 用户放真实印章文档图
-│   ├── synthetic_seals/  # 用户放传统合成印章图
-│   └── documents/        # 无印章文档图
-└── outputs/
+python -m pytest tests        # 33 passed（CPU，无网络，无 SD 权重）
+python scripts/run_stage1.py --stub --steps 3 ...
+python scripts/run_stage2.py --stub ...
+python scripts/run_inference.py --stub --mode real|fake|forge ...
 ```
+
+测试覆盖：
+* `test_losses.py` —— Eq.1 双分支梯度、Eq.2 不碰 prompt、Eq.4 加权求和/层数校验、
+  Eq.5 恒等式、Eq.6 左右项梯度归属；
+* `test_training.py` —— 真实跑 3/6 步训练，断言 θ 冻结、`T_f` 变化、三段式、checkpoint 往返；
+* `test_config.py` —— 未知键、`alpha` 迁移、schedule 校验、`--set` 覆写；
+* `test_data.py` / `test_models.py` —— 合成与数据集、forger 形状、stub 后端接口。
+
+## 5. 仍需人工确认的假设
+
+1. `α_l` 全 1、VGG 层 `[3,8,17,26,35]`（论文只写 "l from 0 to 4"）。
+2. 训练分辨率 512（论文未写；官方数据集 512 / 推理默认 256）。
+3. prompt 学习率 2e-3（论文未给，取自官方代码）。
+4. 三段步数 1000/4000/10000（论文只说"直到视觉满意"）。
+5. 论文正文与 Eq.4 关于 "pixel space" 的表述互相矛盾；默认按公式（VGG）。

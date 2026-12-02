@@ -1,58 +1,78 @@
-# Seal2Real default configuration
-# Paper: "Seal2Real: Prompt Prior Learning on Diffusion Model for
-#        Unsupervised Document Seal Data Generation and Realisation"
+# Seal2Real configuration
+# Paper: Seal2Real: Prompt Prior Learning on Diffusion Model for Unsupervised
+#        Document Seal Data Generation and Realisation (arXiv:2310.00546)
+#
+# Every value is annotated with its provenance:
+#   [paper p.N]      explicitly stated in the paper
+#   [official]       taken from the official repo (paper does not state it)
+#   [assumption]     neither source specifies it; chosen here
 
-# ---------------- Paths (relative to repo root) ----------------
 data:
-  real_dir:       data/real_seals       # unpaired real seal document images
-  synthetic_seals: data/synthetic_seals # traditionally-synthesized seal docs
-  documents:      data/documents        # seal-free documents (for synthesis)
-  out_dir:        outputs
+  real_dir:        data/real_seals        # unpaired real seal images
+  synthetic_seals: data/synthetic_seals   # traditionally synthesised seals
+  documents:       data/documents         # seal-free pages (on_document mode)
+  realised_dir:    outputs/realised        # forger output cached for eval
+  out_dir:         outputs
 
-# ---------------- Stable Diffusion base ----------------
 sd:
-  model_id:  "stabilityai/stable-diffusion-2-base"
+  model_id:   "stabilityai/stable-diffusion-2-base"
+  local_path: null            # set to a local dir for offline (modelscope) use
+  resolution: 512             # [assumption] paper never states it
+  precision:  fp16            # falls back to fp32 on CPU
+  stub:       false           # true => CPU-only fake backend (tests/smoke)
 
-# ---------------- Stage 1: Prompt Learning (Eq. 1-2) ----------------
-stage1:
-  real_prompt_init:  "A photo of document with real seal"
-  fake_prompt_init:  "A photo of document with fake seal"
-  lr_prompt: 1.0e-4
-  lr_unet:   1.0e-5
+stage1:                       # Eq.1 + Eq.2, paper p.9
+  real_prompt_init: "A photo of document with real seal"    # [paper p.7]
+  fake_prompt_init: "A photo of document with fake seal"    # [paper p.7]
+  lr_prompt: 2.0e-3           # [official] paper gives no prompt lr
+  lr_unet:   2.0e-6           # [paper p.13] Adam, 2e-6
+  scheduler: constant         # constant | cosine   [assumption]
   batch_size: 2
-  train_steps: 5000
-  unet_finetune_every: 5      # UNet fine-tune every N prompt steps
+  num_workers: 2
+  train_steps: 5000           # [assumption]
+  prompt_steps_per_unet: 4    # Eq.1 steps per Eq.2 step   [assumption]
   grad_clip: 1.0
   save_every: 500
-  seed: 42
+  vis_every: 500
+  vis_steps: 20
 
-# ---------------- Stage 2: Forger Network (Eq. 3-6) ----------------
-stage2:
+stage2:                       # Eq.3 - Eq.6, paper p.10-11
   unet_base_channels: 32
   unet_depths: 4
   lr_forger: 1.0e-4
+  lr_prompt_adv: 2.0e-3       # Eq.6 updates T_f
+  lr_sd_adv: 2.0e-6           # Eq.6 updates theta
   batch_size: 2
-  train_steps: 8000
-  alpha: 1.0                  # content loss weight (Eq. 5)
-  gan_warmup: 500             # pure content+prompt before GAN
-  gan_weight: 0.1             # adversarial loss weight
-  vgg_layer: 32               # VGG19 features[:33] ~ block4_3
-  image_loss_weight: 0.5      # L_image weight
+  num_workers: 2
+  # three-phase schedule (paper Sec. 2.3): content -> forger -> adversarial
+  content_steps: 1000         # [assumption]
+  forger_steps: 4000          # [assumption]
+  train_steps: 10000          # [assumption]
+  w: 1.0                      # [paper Eq.5] weight of L_content
+  adv_weight: 1.0             # Eq.6 weight inside L_forger during phase C
+  adv_every: 4                # phi updated every step, theta/T_f every N
+  content_pixel_weight: 0.0   # 0 = Eq.4 only (paper Eq.4 is VGG-only)
+  vgg_layer_ids: [3, 8, 17, 26, 35]        # [assumption] 5 block-end ReLUs
+  vgg_layer_weights: [1.0, 1.0, 1.0, 1.0, 1.0]   # [assumption] paper gives no a_l
+  vgg_pretrained: true
+  grad_clip: 1.0
   save_every: 500
-  seed: 42
+  vis_every: 500
 
-# ---------------- Downstream evaluation ----------------
-downstream:
-  split: 0.8
+downstream:                   # paper Table 2, p.17
+  train_ratio: 0.8
+  image_size: 256
+  batch_size: 4
   segmentation:
     base_channels: 32
-    epochs: 50
+    epochs: 30
     lr: 1.0e-4
   authenticity:
     clip_model: "openai/clip-vit-base-patch32"
     epochs: 10
     lr: 1.0e-3
   ocr:
-    num_classes: 256
-    epochs: 10
+    backend: crnn             # crnn | swin (swin not implemented)
+    epochs: 20
     lr: 1.0e-3
+    charset: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"

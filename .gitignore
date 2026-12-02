@@ -16,6 +16,9 @@ data/real_seals/
 data/synthetic_seals/
 data/documents/
 
+# Test artefacts (this machine has no usable system temp dir)
+tests/_artifacts/
+
 # IDE
 .vscode/
 .idea/
